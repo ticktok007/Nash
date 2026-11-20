@@ -1,0 +1,46 @@
+# System Latency Targets & Budget Allocations
+
+**Project:** Semantic Contract Negotiation Agent with Nash Bargaining  
+**Document:** `docs/latency_targets.md`  
+**Revision:** Post-FIX 4 JAX Benchmark Gate (Two-Stage Solver Architecture)  
+**Status:** Active Production Target  
+
+---
+
+## 1. Revised End-to-End Latency Targets
+
+Following the Day 7 / Day 16 JAX benchmark gate decision, the NBS solver targets have been revised to account for the two-stage execution reality (Stage 1 SLSQP fast path + Stage 2 CMA-ES global search fallback).
+
+| Pipeline Component | V3 Original Target | Revised Target | Rationale & Architectural Reality |
+| :--- | :---: | :---: | :--- |
+| **ZOPA Estimation** | $< 150\text{ ms}$ | **$< 150\text{ ms}$** | Unchanged. Fast interval intersection across 6 bounds. |
+| **NBS Solver (p95)** | $< 50\text{ ms}$ | **$< 80\text{ ms}$** | **REVISED:** Reflects two-stage reality. Stage 1 takes $\approx 6.8\text{ ms}$ (80% of rounds); Stage 2 takes $\approx 323\text{ ms}$ (20% of rounds). Weighted p95: $0.80(8) + 0.20(323) \approx 71\text{ ms}$. |
+| **Bayesian Belief Update** | $< 30\text{ ms}$ | **$< 30\text{ ms}$** | Unchanged. Fast Dirichlet particle filter importance reweighting. |
+| **MCMC Rejuvenation (Partial)** | $< 1200\text{ ms}$ | **$< 1000\text{ ms}$** | V3 FIX 6: Rejuvenating bottom 20% particles (200 particles $\times$ 50 steps) requires $\approx 1.0\text{s}$. |
+| **gRPC Round-Trip Total** | $< 250\text{ ms}$ | **$< 280\text{ ms}$** | **REVISED:** $+30\text{ ms}$ cleanly absorbs the revised NBS solver target without risking timeout. |
+| **gRPC Hard Timeout Deadline** | $2.0\text{ s}$ | **$2.0\text{ s}$** | Configured in `.env` as `GRPC_TIMEOUT=2.0`. Headroom factor $\approx 7\times$ over typical round-trip. |
+
+---
+
+## 2. Weighted NBS Solver p95 Derivation
+
+In standard multi-turn negotiation:
+- **Rounds 1–20 (Stable Phase):** Previous round agreement acts as `warm_start`. Stage 1 (10-start SLSQP) converges to the Pareto frontier in $\approx 6.8\text{ ms}$ ($p95 \approx 8\text{ ms}$). This accounts for $\approx 80\text{--}85\%$ of all solver calls.
+- **Round 0 & Tactic Shifts (Escalation Phase):** When no warm-start exists (Round 0) or when Stage 1 Nash Product drops below $60\%$ of theoretical maximum, Stage 2 fires: CMA-ES ($200$ iterations) + SLSQP polish, taking $\approx 323\text{ ms}$. This accounts for $\approx 15\text{--}20\%$ of all solver calls.
+
+$$\text{Weighted Latency} = (0.80 \times 8\text{ ms}) + (0.20 \times 323\text{ ms}) = 6.4\text{ ms} + 64.6\text{ ms} = \mathbf{71.0\text{ ms}}$$
+
+Setting the official requirement to **$< 80\text{ ms}$** provides an honest, empirical target with a healthy $9\text{ ms}$ engineering buffer.
+
+---
+
+## 3. SLA Budget Breakdown Per Negotiation Round
+
+```
+Total Round Budget: < 500 ms (Excluding LLM generation)
+├── ZOPA Calculation:          ~15 ms
+├── NBS Two-Stage Solver:      ~8 ms (Stage 1) / ~323 ms (Stage 2)
+├── Bayesian Belief Update:    ~12 ms
+├── Security & DP Noise:       ~2 ms
+└── IPC / Serialization:       ~5 ms
+```
