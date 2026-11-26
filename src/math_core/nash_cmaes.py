@@ -66,6 +66,8 @@ class NashSolverCMAES:
         self.u_c_fn = u_c_fn
         self.u_v_fn = u_v_fn
         self.last_latency_ms: float = 0.0
+        self.last_cmaes_iters: int = 0
+        self.last_slsqp_iters: int = 0
 
     def _to_normalized(self, x: np.ndarray) -> np.ndarray:
         """Maps raw SLA agreement vector [6] to normalized [0, 1]^6."""
@@ -173,8 +175,10 @@ class NashSolverCMAES:
         if previous_solution is not None:
             prev_arr = np.asarray(previous_solution, dtype=np.float64).reshape(6)
             x0_norm = np.clip(self._to_normalized(prev_arr), 1e-4, 1.0 - 1e-4)
+            active_sigma0 = min(self.sigma0, 0.05)
         else:
             x0_norm = rng.uniform(0.05, 0.95, size=6)
+            active_sigma0 = self.sigma0
 
         lo_bounds = [0.0] * 6
         hi_bounds = [1.0] * 6
@@ -186,14 +190,16 @@ class NashSolverCMAES:
             "bounds": [lo_bounds, hi_bounds],
             "maxiter": self.maxiter,
             "tolx": self.tolx,
+            "tolfun": 1e-7,
             "verbose": -9,
         }
         if self.seed is not None:
             cma_opts["seed"] = int(self.seed)
 
         # Phase 1: CMA-ES Global Search
-        es = cma.CMAEvolutionStrategy(x0_norm.tolist(), self.sigma0, cma_opts)
+        es = cma.CMAEvolutionStrategy(x0_norm.tolist(), active_sigma0, cma_opts)
         es.optimize(objective)
+        self.last_cmaes_iters = int(es.countiter)
 
         s_cmaes = np.clip(np.asarray(es.result.xbest, dtype=np.float64), 0.0, 1.0)
         np_cmaes = self._nash_product_norm(s_cmaes, cw_arr, vw_arr, d_c, d_v)
@@ -207,6 +213,7 @@ class NashSolverCMAES:
             bounds=[(0.0, 1.0)] * 6,
             options={"maxiter": 100, "ftol": 1e-9},
         )
+        self.last_slsqp_iters = int(getattr(slsqp_res, "nit", 0))
         s_slsqp = np.clip(np.asarray(slsqp_res.x, dtype=np.float64), 0.0, 1.0)
         np_slsqp = self._nash_product_norm(s_slsqp, cw_arr, vw_arr, d_c, d_v)
 

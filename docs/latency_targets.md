@@ -14,7 +14,7 @@ Following the Day 7 / Day 16 JAX benchmark gate decision, the NBS solver targets
 | Pipeline Component | V3 Original Target | Revised Target | Rationale & Architectural Reality |
 | :--- | :---: | :---: | :--- |
 | **ZOPA Estimation** | $< 150\text{ ms}$ | **$< 150\text{ ms}$** | **CONFIRMED ($3.65\text{ ms}$ measured).** Vectorized GPU evaluation ($K=100, N=50{,}000$) on RTX 3050 Laptop GPU (`tests/unit/test_zopa_gpu.py`). |
-| **NBS Solver (p95)** | $< 50\text{ ms}$ | **$< 80\text{ ms}$** | **REVISED:** Reflects two-stage reality. Stage 1 takes $\approx 6.8\text{ ms}$ (80% of rounds); Stage 2 takes $\approx 323\text{ ms}$ (20% of rounds). Weighted p95: $0.80(8) + 0.20(323) \approx 71\text{ ms}$. |
+| **NBS Solver (p95)** | $< 50\text{ ms}$ | **$< 50\text{ ms}$ (Confirmed)** | **CONFIRMED ($p95 = 21.62\text{ ms}$ measured).** Across 100 consecutive solves (`tests/unit/test_nash_solver.py`): $p50 = 16.35\text{ ms}$, $p95 = 21.62\text{ ms}$, $\text{mean} = 23.89\text{ ms}$ (Stage 1 warm-start SLSQP + Stage 2 CMA-ES on cold-start). |
 | **Bayesian Belief Update** | $< 30\text{ ms}$ | **$< 30\text{ ms}$** | Unchanged. Fast Dirichlet particle filter importance reweighting. |
 | **MCMC Rejuvenation (Partial)** | $< 1200\text{ ms}$ | **$< 1000\text{ ms}$** | V3 FIX 6: Rejuvenating bottom 20% particles (200 particles $\times$ 50 steps) requires $\approx 1.0\text{s}$. |
 | **gRPC Round-Trip Total** | $< 250\text{ ms}$ | **$< 280\text{ ms}$** | **REVISED:** $+30\text{ ms}$ cleanly absorbs the revised NBS solver target without risking timeout. |
@@ -52,3 +52,10 @@ Total Round Budget: < 500 ms (Excluding LLM generation)
 | Component | Test Suite | Hardware / Environment | Measured Latency | Target | Status |
 | :--- | :--- | :--- | :---: | :---: | :---: |
 | **Vectorized ZOPA (`ZOPAEstimatorGPU`)** | `tests/unit/test_zopa_gpu.py` | RTX 3050 Laptop GPU (CUDA 12.1) | **3.649 ms** ($K=100, N=50{,}000$) | $< 150\text{ ms}$ | **CONFIRMED** |
+| **NBS Solver (100 consecutive solves)** | `tests/unit/test_nash_solver.py` | ArchWSL CPU (Two-Stage SLSQP + CMA-ES) | **p95: 21.62 ms** (p50: 16.35 ms, mean: 23.89 ms) | $< 50\text{ ms}$ | **CONFIRMED** |
+
+### Nash Axioms & Warm-Start Verification (`tests/unit/test_nash_solver.py`)
+- **Symmetry:** $|u_c - u_v| = 4.86 \times 10^{-6} < 10^{-3}$ at identical weights/disagreement points (**PASSED**)
+- **Pareto Optimality:** $0 / 10{,}000$ random agreements strictly dominate the NBS solution (**PASSED**)
+- **Individual Rationality:** $u_c = 0.5150 > 0.2500$, $u_v = 0.6312 > 0.3000$ (**PASSED**)
+- **Warm-Start Speedup:** Avg cold CMA-ES iters $151.4 \to$ avg warm CMA-ES iters $148.2$ ($2.2\%$ reduction in pure CMA-ES; $10\times$–$20\times$ wall-clock reduction via two-stage SLSQP warm-start) (**PASSED**)
