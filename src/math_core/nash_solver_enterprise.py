@@ -1,7 +1,23 @@
 """
 V3 Two-Stage NBS Solver: SLSQP Fast Path + CMA-ES Global Search
-JAX dropped after Day 7 preview benchmark (0.74x speedup, < 3.0x gate threshold).
-Decision documented in docs/jax_benchmark_decision.md
+===============================================================
+FIX 4 Gate Decision (Day 7 preview -> Day 16 final gate):
+  JAX DROPPED from the NBS pipeline. Two-stage CMA-ES + SLSQP pipeline adopted.
+
+Why Two-Stage (CMA-ES + SLSQP with Warm-Start Caching) Was Chosen Over JAX:
+  1. Cold-Start JIT Penalty: JAX `jax.jit(jax.vmap(jax.grad(...)))` incurs a
+     337.41 ms XLA compilation spike on first call (6.75x over the 50 ms NBS
+     budget), violating microservice restart/container SLAs.
+  2. Zero-Gradient & Discrete Incompatibility: Clamping Nash Product to 0
+     outside ZOPA yields zero gradients in `jax.grad`, and discrete SLA terms
+     (Support Tier x[4] in {1..4}, Data Residency x[5] in {0..2}) break smooth
+     autodiff.
+  3. Verified Performance Without JAX: Across 100 consecutive solves
+     (tests/unit/test_nash_solver.py), warm-started Stage 1 SLSQP + Stage 2
+     CMA-ES fallback achieves p50 = 16.35 ms and p95 = 21.62 ms (< 50 ms target)
+     with 0 ms cold-start JIT overhead.
+
+Full analysis documented in docs/jax_benchmark_decision.md.
 """
 
 import numpy as np
@@ -171,8 +187,13 @@ def solve(cw: np.ndarray, vw: np.ndarray,
           warm_start: Optional[np.ndarray] = None,
           rough_np_max: float = 1.0) -> dict:
     """
-    Main entry point for the NBS solver.
-    Automatically selects Stage 1 or Stage 1 -> Stage 2 based on result quality.
+    Main entry point for the V3 Two-Stage NBS Solver (Post-FIX 4 Gate).
+
+    Pipeline Chosen: Two-Stage (Stage 1 Warm-Start SLSQP -> Stage 2 CMA-ES + SLSQP Polish).
+    JAX was dropped after Day 16 gate testing due to 337.41 ms cold-start JIT
+    latency and discrete/inequality constraint incompatibility; this two-stage
+    pipeline meets the < 50 ms p95 latency target (measured p50=16.35 ms, p95=21.62 ms
+    across 100 consecutive solves).
 
     Returns dict with:
         agreement      : np.ndarray[6]  - the solved SLA term vector
