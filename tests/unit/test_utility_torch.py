@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 # Test 1: Torch output matches numpy reference within 1e-5 for 1000 agreements
 # ==============================================================================
-def test_torch_numpy_parity_1000_samples():
+def test_1_torch_numpy_parity_1000_samples():
     """
     Test 1: Torch output matches numpy reference within 1e-5 tolerance for 1000 random agreements.
     Tests both 'customer'/'client' and 'vendor' parties across multiple weight vectors.
@@ -82,7 +82,7 @@ def test_torch_numpy_parity_1000_samples():
 # ==============================================================================
 # Test 2: Monotonicity per term across 1000 samples
 # ==============================================================================
-def test_monotonicity_per_term_1000_samples():
+def test_2_monotonicity_per_term_1000_samples():
     """
     Test 2: Monotonicity per term.
     Specifically confirms increasing uptime increases customer utility monotonically across 1000 samples.
@@ -99,7 +99,7 @@ def test_monotonicity_per_term_1000_samples():
     agreements_uptime = base.clone()
     agreements_uptime[:, 0] = steps  # Uptime increasing monotonically from 0 to 1
 
-    # Equal weights or focused uptime weight
+    # Focused uptime weight
     weights_uptime = torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
 
     u_customer_uptime = compute_component_utilities(agreements_uptime, party='customer')[:, 0]
@@ -145,7 +145,7 @@ def test_monotonicity_per_term_1000_samples():
 # ==============================================================================
 # Test 3: Batch shape correctness: [5000, 6] x [100, 6] -> [100, 5000]
 # ==============================================================================
-def test_batch_shape_correctness():
+def test_3_batch_shape_correctness():
     """
     Test 3: Batch shape correctness — input [5000,6] x [100,6] -> output [100,5000].
     """
@@ -167,7 +167,7 @@ def test_batch_shape_correctness():
 # ==============================================================================
 # Test 4: GPU vs CPU wall-clock on [50000, 6] x [100, 6] — log speedup ratio
 # ==============================================================================
-def test_gpu_vs_cpu_wallclock_benchmark():
+def test_4_gpu_vs_cpu_wallclock_benchmark():
     """
     Test 4: GPU vs CPU wall-clock on [50000,6] x [100,6] — log speedup ratio.
     Measures and logs wall-clock execution time and confirms GPU acceleration.
@@ -235,7 +235,7 @@ def test_gpu_vs_cpu_wallclock_benchmark():
 # ==============================================================================
 # Test 5: Both parties' utilities are in [0, 1] for all normalized inputs
 # ==============================================================================
-def test_utilities_bounded_in_unit_interval():
+def test_5_utilities_bounded_in_unit_interval():
     """
     Test 5: Both parties' utilities are in [0,1] for all normalized inputs.
     Tests interior points, extremes (0.0, 1.0), and arbitrary out-of-bound inputs.
