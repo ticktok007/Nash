@@ -13,7 +13,7 @@ Following the Day 7 / Day 16 JAX benchmark gate decision, the NBS solver targets
 
 | Pipeline Component | V3 Original Target | Revised Target | Rationale & Architectural Reality |
 | :--- | :---: | :---: | :--- |
-| **ZOPA Estimation** | $< 150\text{ ms}$ | **$< 150\text{ ms}$** | Unchanged. Fast interval intersection across 6 bounds. |
+| **ZOPA Estimation** | $< 150\text{ ms}$ | **$< 150\text{ ms}$** | **CONFIRMED ($3.65\text{ ms}$ measured).** Vectorized GPU evaluation ($K=100, N=50{,}000$) on RTX 3050 Laptop GPU (`tests/unit/test_zopa_gpu.py`). |
 | **NBS Solver (p95)** | $< 50\text{ ms}$ | **$< 80\text{ ms}$** | **REVISED:** Reflects two-stage reality. Stage 1 takes $\approx 6.8\text{ ms}$ (80% of rounds); Stage 2 takes $\approx 323\text{ ms}$ (20% of rounds). Weighted p95: $0.80(8) + 0.20(323) \approx 71\text{ ms}$. |
 | **Bayesian Belief Update** | $< 30\text{ ms}$ | **$< 30\text{ ms}$** | Unchanged. Fast Dirichlet particle filter importance reweighting. |
 | **MCMC Rejuvenation (Partial)** | $< 1200\text{ ms}$ | **$< 1000\text{ ms}$** | V3 FIX 6: Rejuvenating bottom 20% particles (200 particles $\times$ 50 steps) requires $\approx 1.0\text{s}$. |
@@ -38,9 +38,17 @@ Setting the official requirement to **$< 80\text{ ms}$** provides an honest, emp
 
 ```
 Total Round Budget: < 500 ms (Excluding LLM generation)
-├── ZOPA Calculation:          ~15 ms
+├── ZOPA Calculation:          ~3.65 ms (Verified on RTX 3050; budget < 150 ms)
 ├── NBS Two-Stage Solver:      ~8 ms (Stage 1) / ~323 ms (Stage 2)
 ├── Bayesian Belief Update:    ~12 ms
 ├── Security & DP Noise:       ~2 ms
 └── IPC / Serialization:       ~5 ms
 ```
+
+---
+
+## 4. Empirical Verification Log
+
+| Component | Test Suite | Hardware / Environment | Measured Latency | Target | Status |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| **Vectorized ZOPA (`ZOPAEstimatorGPU`)** | `tests/unit/test_zopa_gpu.py` | RTX 3050 Laptop GPU (CUDA 12.1) | **3.649 ms** ($K=100, N=50{,}000$) | $< 150\text{ ms}$ | **CONFIRMED** |
