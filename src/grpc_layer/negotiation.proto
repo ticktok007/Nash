@@ -58,6 +58,7 @@ message SolveNashRequest {
   bool has_warm_start = 7;
   double rough_np_max = 8;
   float timeout_ms = 9;                   // Server-side deadline awareness (ms)
+  optional double epsilon = 10;           // Differential privacy budget in (0, 50]
 }
 
 message SolveNashResponse {
@@ -83,6 +84,7 @@ message CheckZOPARequest {
   double d_v = 5;
   int32 n_agreements = 6;                 // Default: 50000
   float timeout_ms = 7;                   // Server-side deadline awareness (ms)
+  optional double epsilon = 8;            // Differential privacy budget in (0, 50]
 }
 
 message CheckZOPAResponse {

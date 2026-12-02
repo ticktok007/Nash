@@ -1,0 +1,320 @@
+"""
+gRPC Math Server — NashSolverService + ZOPAService
+==================================================
+Project:   Semantic Contract Negotiation Agent with Nash Bargaining
+Reference: V3 gRPC Layer, Phase 1 Math-Core Microservice
+
+Implements GrpcMathServer serving:
+  1. NashSolverService.SolveNash  -> V3 Two-Stage NBS Solver (SLSQP + CMA-ES)
+  2. ZOPAService.CheckZOPA        -> PyTorch CUDA ZOPAEstimatorGPU
+
+Includes strict server-side input validation:
+  - Weight vectors must have length 6, be non-negative, and sum to 1.0 +/- 1e-4
+  - Agreement values (warm-start) must lie within SLA domain bounds
+  - Differential privacy epsilon (when provided) must lie in (0, 50]
+  - Disagreement points d_c, d_v must lie in [0.0, 1.0]
+  Violations abort with grpc.StatusCode.INVALID_ARGUMENT and a readable message.
+"""
+
+from concurrent import futures
+import time
+from typing import Optional
+import grpc
+import numpy as np
+import torch
+
+from src.grpc_layer import negotiation_pb2, negotiation_pb2_grpc
+from src.math_core.nash_solver_enterprise import (
+    BOUNDS_HI,
+    BOUNDS_LO,
+    solve as solve_nbs_two_stage,
+)
+from src.math_core.utility_numpy import compute_utility_batch_numpy
+from src.math_core.zopa_torch import ZOPAEstimatorGPU
+
+WEIGHT_SUM_TOL = 1e-4
+BOUNDS_TOL = 1e-4
+MAX_EPSILON = 50.0
+
+
+def _customer_utility(x: np.ndarray, cw: np.ndarray) -> float:
+    return float(
+        compute_utility_batch_numpy(
+            np.asarray(x, dtype=np.float32).reshape(1, 6),
+            np.asarray(cw, dtype=np.float32).reshape(1, 6),
+            party="customer",
+        )[0, 0]
+    )
+
+
+def _vendor_utility(x: np.ndarray, vw: np.ndarray) -> float:
+    return float(
+        compute_utility_batch_numpy(
+            np.asarray(x, dtype=np.float32).reshape(1, 6),
+            np.asarray(vw, dtype=np.float32).reshape(1, 6),
+            party="vendor",
+        )[0, 0]
+    )
+
+
+def _validate_weight_vector(weights: np.ndarray, label: str) -> Optional[str]:
+    if weights.shape != (6,):
+        return f"{label} must contain exactly 6 weights, got {weights.shape}."
+    if not np.all(np.isfinite(weights)):
+        return f"{label} contains non-finite values."
+    if np.any(weights < 0.0):
+        return f"{label} must be non-negative."
+    w_sum = float(np.sum(weights))
+    if abs(w_sum - 1.0) > WEIGHT_SUM_TOL:
+        return (
+            f"{label} must sum to 1.0 +/- {WEIGHT_SUM_TOL:.0e}, "
+            f"got {w_sum:.6f}."
+        )
+    return None
+
+
+def _validate_agreement_bounds(agreement: np.ndarray, label: str) -> Optional[str]:
+    if agreement.shape != (6,):
+        return f"{label} must contain exactly 6 SLA terms, got {agreement.shape}."
+    if not np.all(np.isfinite(agreement)):
+        return f"{label} contains non-finite values."
+    below = agreement < (BOUNDS_LO - BOUNDS_TOL)
+    above = agreement > (BOUNDS_HI + BOUNDS_TOL)
+    if np.any(below) or np.any(above):
+        return (
+            f"{label} values out of SLA bounds "
+            f"[{BOUNDS_LO.tolist()} .. {BOUNDS_HI.tolist()}], "
+            f"got {agreement.tolist()}."
+        )
+    return None
+
+
+def _validate_epsilon(request) -> Optional[str]:
+    if request.HasField("epsilon"):
+        eps = float(request.epsilon)
+        if not np.isfinite(eps) or eps <= 0.0 or eps > MAX_EPSILON:
+            return f"epsilon must be in (0, {MAX_EPSILON}], got {eps}."
+    return None
+
+
+def _validate_particle_cloud(
+    cloud: negotiation_pb2.ParticleCloud, label: str
+) -> tuple[Optional[np.ndarray], Optional[str]]:
+    if cloud.n_particles <= 0:
+        return None, f"{label}.n_particles must be positive, got {cloud.n_particles}."
+    expected_len = cloud.n_particles * 6
+    if len(cloud.flat_weights) != expected_len:
+        return None, (
+            f"{label}.flat_weights length must equal n_particles * 6 ({expected_len}), "
+            f"got {len(cloud.flat_weights)}."
+        )
+    arr = np.asarray(cloud.flat_weights, dtype=np.float32).reshape(
+        cloud.n_particles, 6
+    )
+    if not np.all(np.isfinite(arr)):
+        return None, f"{label} contains non-finite particle weights."
+    if np.any(arr < 0.0):
+        return None, f"{label} particle weights must be non-negative."
+    sums = np.sum(arr, axis=1)
+    bad_idx = np.where(np.abs(sums - 1.0) > WEIGHT_SUM_TOL)[0]
+    if len(bad_idx) > 0:
+        idx0 = int(bad_idx[0])
+        return None, (
+            f"{label} particle {idx0} weights must sum to 1.0 +/- {WEIGHT_SUM_TOL:.0e}, "
+            f"got {float(sums[idx0]):.6f}."
+        )
+    return arr, None
+
+
+class GrpcMathServer(
+    negotiation_pb2_grpc.NashSolverServiceServicer,
+    negotiation_pb2_grpc.ZOPAServiceServicer,
+):
+    """
+    Unified gRPC Math-Core Server implementing NashSolverService and ZOPAService.
+    """
+
+    def __init__(
+        self,
+        zopa_n_agreements: int = 50000,
+        device: Optional[torch.device] = None,
+        seed: Optional[int] = 42,
+    ) -> None:
+        self.device = (
+            device
+            if device is not None
+            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        self.zopa_estimator = ZOPAEstimatorGPU(
+            n_agreements=zopa_n_agreements,
+            device=self.device,
+            seed=seed,
+        )
+        # Warm up CUDA cuBLAS context at server startup so first RPC hits <150ms
+        if self.device.type == "cuda":
+            with torch.no_grad():
+                dummy = torch.full(
+                    (1, 6), 1.0 / 6.0, device=self.device, dtype=torch.float32
+                )
+                self.zopa_estimator.estimate_zopa(
+                    dummy, dummy, 0.5, 0.5, n_agreements=zopa_n_agreements
+                )
+        self._server: Optional[grpc.Server] = None
+
+    def SolveNash(
+        self,
+        request: negotiation_pb2.SolveNashRequest,
+        context: grpc.ServicerContext,
+    ) -> negotiation_pb2.SolveNashResponse:
+        # 1. Validate weights
+        cw = np.asarray(request.customer_weights, dtype=np.float64)
+        vw = np.asarray(request.vendor_weights, dtype=np.float64)
+
+        err = _validate_weight_vector(cw, "customer_weights")
+        if err:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+
+        err = _validate_weight_vector(vw, "vendor_weights")
+        if err:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+
+        # 2. Validate disagreement points
+        if not (0.0 <= request.d_c <= 1.0) or not (0.0 <= request.d_v <= 1.0):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Disagreement points d_c={request.d_c}, d_v={request.d_v} must be in [0, 1].",
+            )
+
+        # 3. Validate epsilon if provided
+        err = _validate_epsilon(request)
+        if err:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+
+        # 4. Validate warm-start agreement if provided
+        warm_start = None
+        if request.has_warm_start or len(request.previous_solution) > 0:
+            ws = np.asarray(request.previous_solution, dtype=np.float64)
+            err = _validate_agreement_bounds(ws, "previous_solution")
+            if err:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+            warm_start = np.clip(ws, BOUNDS_LO, BOUNDS_HI)
+
+        rough_np_max = request.rough_np_max if request.rough_np_max > 0.0 else 0.25
+
+        # 5. Solve via V3 Two-Stage NBS Solver
+        res = solve_nbs_two_stage(
+            cw=cw,
+            vw=vw,
+            d_c=float(request.d_c),
+            d_v=float(request.d_v),
+            u_c_fn=_customer_utility,
+            u_v_fn=_vendor_utility,
+            warm_start=warm_start,
+            rough_np_max=float(rough_np_max),
+        )
+
+        ag = res["agreement"]
+        if ag is None:
+            ag = (BOUNDS_LO + BOUNDS_HI) / 2.0
+
+        u_c = _customer_utility(ag, cw)
+        u_v = _vendor_utility(ag, vw)
+
+        sla_msg = negotiation_pb2.SLATerms(
+            uptime=float(ag[0]),
+            latency_p99=float(ag[1]),
+            penalty_cap=float(ag[2]),
+            duration_months=float(ag[3]),
+            support_tier=int(round(ag[4])),
+            data_residency=int(round(ag[5])),
+        )
+
+        return negotiation_pb2.SolveNashResponse(
+            agreement=sla_msg,
+            agreement_vector=[float(v) for v in ag],
+            nash_product=float(res["nash_product"]),
+            customer_utility=u_c,
+            vendor_utility=u_v,
+            stage_used=int(res["stage_used"]),
+            converged=bool(res["converged"]),
+            latency_ms=float(res["latency_ms"]),
+        )
+
+    def CheckZOPA(
+        self,
+        request: negotiation_pb2.CheckZOPARequest,
+        context: grpc.ServicerContext,
+    ) -> negotiation_pb2.CheckZOPAResponse:
+        t0 = time.perf_counter()
+
+        # 1. Validate particle clouds
+        c_arr, err = _validate_particle_cloud(
+            request.customer_particles, "customer_particles"
+        )
+        if err:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+
+        v_arr, err = _validate_particle_cloud(
+            request.vendor_particles, "vendor_particles"
+        )
+        if err:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+
+        # 2. Validate disagreement points
+        if not (0.0 <= request.d_c <= 1.0) or not (0.0 <= request.d_v <= 1.0):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Disagreement points d_c={request.d_c}, d_v={request.d_v} must be in [0, 1].",
+            )
+
+        # 3. Validate epsilon if provided
+        err = _validate_epsilon(request)
+        if err:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+
+        n_agreements = request.n_agreements if request.n_agreements > 0 else 50000
+
+        c_tensor = torch.from_numpy(c_arr).to(self.device)
+        v_tensor = torch.from_numpy(v_arr).to(self.device)
+
+        zopa_exists, zopa_fraction = self.zopa_estimator.estimate_zopa(
+            customer_particles=c_tensor,
+            vendor_particles=v_tensor,
+            d_c=float(request.d_c),
+            d_v=float(request.d_v),
+            n_agreements=n_agreements,
+        )
+        total_ms = (time.perf_counter() - t0) * 1000.0
+
+        return negotiation_pb2.CheckZOPAResponse(
+            zopa_exists=bool(zopa_exists),
+            zopa_fraction=float(zopa_fraction),
+            latency_ms=float(total_ms),
+        )
+
+    def start(self, host: str = "127.0.0.1", port: int = 50051, max_workers: int = 4) -> int:
+        """Starts the gRPC server and returns the bound port."""
+        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
+        negotiation_pb2_grpc.add_NashSolverServiceServicer_to_server(self, self._server)
+        negotiation_pb2_grpc.add_ZOPAServiceServicer_to_server(self, self._server)
+        bound_port = self._server.add_insecure_port(f"{host}:{port}")
+        self._server.start()
+        return bound_port
+
+    def stop(self, grace: Optional[float] = 1.0) -> None:
+        if self._server is not None:
+            self._server.stop(grace).wait()
+            self._server = None
+
+
+def serve(host: str = "0.0.0.0", port: int = 50051) -> None:
+    """Blocking entrypoint for standalone math-core gRPC container."""
+    servicer = GrpcMathServer()
+    bound_port = servicer.start(host=host, port=port)
+    print(f"GrpcMathServer listening on {host}:{bound_port} (device={servicer.device})")
+    if servicer._server is not None:
+        servicer._server.wait_for_termination()
+
+
+if __name__ == "__main__":
+    serve()
