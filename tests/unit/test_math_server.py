@@ -161,3 +161,75 @@ def test_check_zopa_invalid_particle_weights_returns_invalid_argument(grpc_chann
         stub.CheckZOPA(req, timeout=5.0)
     assert exc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "customer_particles" in exc.value.details()
+
+
+def test_fix7_batch_update_belief_both_parties_single_call(grpc_channel):
+    stub = negotiation_pb2_grpc.BeliefServiceStub(grpc_channel)
+
+    req_customer = negotiation_pb2.BeliefUpdateRequest(
+        session_id="batch-belief-sess-01",
+        round_index=1,
+        observed_offer=[99.99, 60.0, 18.0, 6.0, 4.0, 2.0],  # strong customer offer
+        party="customer",
+        tau=0.3,
+        timeout_ms=500.0,
+    )
+    req_vendor = negotiation_pb2.BeliefUpdateRequest(
+        session_id="batch-belief-sess-01",
+        round_index=1,
+        observed_offer=[99.1, 450.0, 2.0, 36.0, 1.0, 0.0],  # strong vendor offer
+        party="vendor",
+        tau=0.3,
+        timeout_ms=500.0,
+    )
+
+    batch_req = negotiation_pb2.BatchBeliefUpdateRequest(
+        requests=[req_customer, req_vendor],
+        timeout_ms=1000.0,
+    )
+    batch_resp = stub.BatchUpdateBelief(batch_req, timeout=5.0)
+
+    assert len(batch_resp.responses) == 2
+    assert batch_resp.total_latency_ms > 0.0
+
+    resp_c, resp_v = batch_resp.responses[0], batch_resp.responses[1]
+    assert resp_c.session_id == "batch-belief-sess-01"
+    assert resp_v.session_id == "batch-belief-sess-01"
+    assert resp_c.round_index == 1 and resp_v.round_index == 1
+
+    # Both expected weight vectors are valid probability distributions on simplex
+    assert len(resp_c.expected_weights) == 6
+    assert len(resp_v.expected_weights) == 6
+    assert np.isclose(sum(resp_c.expected_weights), 1.0, atol=1e-5)
+    assert np.isclose(sum(resp_v.expected_weights), 1.0, atol=1e-5)
+    assert len(resp_c.weight_uncertainty) == 6
+    assert len(resp_v.weight_uncertainty) == 6
+    assert 0.0 < resp_c.ess <= 1000.0
+    assert 0.0 < resp_v.ess <= 1000.0
+
+
+def test_fix7_batch_update_belief_validation_errors(grpc_channel):
+    stub = negotiation_pb2_grpc.BeliefServiceStub(grpc_channel)
+
+    # Empty batch
+    with pytest.raises(grpc.RpcError) as exc_empty:
+        stub.BatchUpdateBelief(negotiation_pb2.BatchBeliefUpdateRequest(), timeout=5.0)
+    assert exc_empty.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+    # Invalid party
+    bad_party_req = negotiation_pb2.BatchBeliefUpdateRequest(
+        requests=[
+            negotiation_pb2.BeliefUpdateRequest(
+                session_id="bad-party",
+                round_index=1,
+                observed_offer=[99.5, 100.0, 10.0, 12.0, 2.0, 1.0],
+                party="mediator",
+                tau=0.3,
+            )
+        ]
+    )
+    with pytest.raises(grpc.RpcError) as exc_party:
+        stub.BatchUpdateBelief(bad_party_req, timeout=5.0)
+    assert exc_party.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert "party" in exc_party.value.details().lower()
+

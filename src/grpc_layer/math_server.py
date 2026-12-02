@@ -17,8 +17,9 @@ Includes strict server-side input validation:
 """
 
 from concurrent import futures
+import threading
 import time
-from typing import Optional
+from typing import Dict, Optional, Tuple
 import grpc
 import numpy as np
 import torch
@@ -29,6 +30,7 @@ from src.math_core.nash_solver_enterprise import (
     BOUNDS_LO,
     solve as solve_nbs_two_stage,
 )
+from src.math_core.particle_filter import BayesianBeliefUpdater
 from src.math_core.utility_numpy import compute_utility_batch_numpy
 from src.math_core.zopa_torch import ZOPAEstimatorGPU
 
@@ -129,9 +131,11 @@ def _validate_particle_cloud(
 class GrpcMathServer(
     negotiation_pb2_grpc.NashSolverServiceServicer,
     negotiation_pb2_grpc.ZOPAServiceServicer,
+    negotiation_pb2_grpc.BeliefServiceServicer,
 ):
     """
-    Unified gRPC Math-Core Server implementing NashSolverService and ZOPAService.
+    Unified gRPC Math-Core Server implementing NashSolverService, ZOPAService,
+    and BeliefService (FIX 7 BatchUpdateBelief).
     """
 
     def __init__(
@@ -139,7 +143,12 @@ class GrpcMathServer(
         zopa_n_agreements: int = 50000,
         device: Optional[torch.device] = None,
         seed: Optional[int] = 42,
+        n_belief_particles: int = 1000,
     ) -> None:
+        self._seed = seed
+        self._n_belief_particles = int(n_belief_particles)
+        self._belief_updaters: Dict[Tuple[str, str], BayesianBeliefUpdater] = {}
+        self._belief_lock = threading.Lock()
         self.device = (
             device
             if device is not None
@@ -166,137 +175,231 @@ class GrpcMathServer(
         request: negotiation_pb2.SolveNashRequest,
         context: grpc.ServicerContext,
     ) -> negotiation_pb2.SolveNashResponse:
-        # 1. Validate weights
-        cw = np.asarray(request.customer_weights, dtype=np.float64)
-        vw = np.asarray(request.vendor_weights, dtype=np.float64)
+        try:
+            # 1. Validate weights
+            cw = np.asarray(request.customer_weights, dtype=np.float64)
+            vw = np.asarray(request.vendor_weights, dtype=np.float64)
 
-        err = _validate_weight_vector(cw, "customer_weights")
-        if err:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+            err = _validate_weight_vector(cw, "customer_weights")
+            if err:
+                raise ValueError(err)
 
-        err = _validate_weight_vector(vw, "vendor_weights")
-        if err:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+            err = _validate_weight_vector(vw, "vendor_weights")
+            if err:
+                raise ValueError(err)
 
-        # 2. Validate disagreement points
-        if not (0.0 <= request.d_c <= 1.0) or not (0.0 <= request.d_v <= 1.0):
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                f"Disagreement points d_c={request.d_c}, d_v={request.d_v} must be in [0, 1].",
+            # 2. Validate disagreement points
+            if not (0.0 <= request.d_c <= 1.0) or not (0.0 <= request.d_v <= 1.0):
+                raise ValueError(
+                    f"Disagreement points d_c={request.d_c}, d_v={request.d_v} must be in [0, 1]."
+                )
+
+            # 3. Validate epsilon if provided
+            err = _validate_epsilon(request)
+            if err:
+                raise ValueError(err)
+
+            # 4. Validate warm-start agreement if provided
+            warm_start = None
+            if request.has_warm_start or len(request.previous_solution) > 0:
+                ws = np.asarray(request.previous_solution, dtype=np.float64)
+                err = _validate_agreement_bounds(ws, "previous_solution")
+                if err:
+                    raise ValueError(err)
+                warm_start = np.clip(ws, BOUNDS_LO, BOUNDS_HI)
+
+            rough_np_max = request.rough_np_max if request.rough_np_max > 0.0 else 0.25
+
+            # 5. Solve via V3 Two-Stage NBS Solver
+            res = solve_nbs_two_stage(
+                cw=cw,
+                vw=vw,
+                d_c=float(request.d_c),
+                d_v=float(request.d_v),
+                u_c_fn=_customer_utility,
+                u_v_fn=_vendor_utility,
+                warm_start=warm_start,
+                rough_np_max=float(rough_np_max),
             )
 
-        # 3. Validate epsilon if provided
-        err = _validate_epsilon(request)
-        if err:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+            ag = res["agreement"]
+            if ag is None:
+                ag = (BOUNDS_LO + BOUNDS_HI) / 2.0
 
-        # 4. Validate warm-start agreement if provided
-        warm_start = None
-        if request.has_warm_start or len(request.previous_solution) > 0:
-            ws = np.asarray(request.previous_solution, dtype=np.float64)
-            err = _validate_agreement_bounds(ws, "previous_solution")
-            if err:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
-            warm_start = np.clip(ws, BOUNDS_LO, BOUNDS_HI)
+            u_c = _customer_utility(ag, cw)
+            u_v = _vendor_utility(ag, vw)
 
-        rough_np_max = request.rough_np_max if request.rough_np_max > 0.0 else 0.25
+            sla_msg = negotiation_pb2.SLATerms(
+                uptime=float(ag[0]),
+                latency_p99=float(ag[1]),
+                penalty_cap=float(ag[2]),
+                duration_months=float(ag[3]),
+                support_tier=int(round(ag[4])),
+                data_residency=int(round(ag[5])),
+            )
 
-        # 5. Solve via V3 Two-Stage NBS Solver
-        res = solve_nbs_two_stage(
-            cw=cw,
-            vw=vw,
-            d_c=float(request.d_c),
-            d_v=float(request.d_v),
-            u_c_fn=_customer_utility,
-            u_v_fn=_vendor_utility,
-            warm_start=warm_start,
-            rough_np_max=float(rough_np_max),
-        )
-
-        ag = res["agreement"]
-        if ag is None:
-            ag = (BOUNDS_LO + BOUNDS_HI) / 2.0
-
-        u_c = _customer_utility(ag, cw)
-        u_v = _vendor_utility(ag, vw)
-
-        sla_msg = negotiation_pb2.SLATerms(
-            uptime=float(ag[0]),
-            latency_p99=float(ag[1]),
-            penalty_cap=float(ag[2]),
-            duration_months=float(ag[3]),
-            support_tier=int(round(ag[4])),
-            data_residency=int(round(ag[5])),
-        )
-
-        return negotiation_pb2.SolveNashResponse(
-            agreement=sla_msg,
-            agreement_vector=[float(v) for v in ag],
-            nash_product=float(res["nash_product"]),
-            customer_utility=u_c,
-            vendor_utility=u_v,
-            stage_used=int(res["stage_used"]),
-            converged=bool(res["converged"]),
-            latency_ms=float(res["latency_ms"]),
-        )
+            return negotiation_pb2.SolveNashResponse(
+                agreement=sla_msg,
+                agreement_vector=[float(v) for v in ag],
+                nash_product=float(res["nash_product"]),
+                customer_utility=u_c,
+                vendor_utility=u_v,
+                stage_used=int(res["stage_used"]),
+                converged=bool(res["converged"]),
+                latency_ms=float(res["latency_ms"]),
+            )
+        except grpc.RpcError:
+            raise
+        except ValueError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        except Exception as exc:
+            context.abort(grpc.StatusCode.INTERNAL, f"SolveNash internal error: {exc}")
 
     def CheckZOPA(
         self,
         request: negotiation_pb2.CheckZOPARequest,
         context: grpc.ServicerContext,
     ) -> negotiation_pb2.CheckZOPAResponse:
-        t0 = time.perf_counter()
+        try:
+            t0 = time.perf_counter()
 
-        # 1. Validate particle clouds
-        c_arr, err = _validate_particle_cloud(
-            request.customer_particles, "customer_particles"
-        )
-        if err:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
-
-        v_arr, err = _validate_particle_cloud(
-            request.vendor_particles, "vendor_particles"
-        )
-        if err:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
-
-        # 2. Validate disagreement points
-        if not (0.0 <= request.d_c <= 1.0) or not (0.0 <= request.d_v <= 1.0):
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                f"Disagreement points d_c={request.d_c}, d_v={request.d_v} must be in [0, 1].",
+            # 1. Validate particle clouds
+            c_arr, err = _validate_particle_cloud(
+                request.customer_particles, "customer_particles"
             )
+            if err:
+                raise ValueError(err)
 
-        # 3. Validate epsilon if provided
-        err = _validate_epsilon(request)
-        if err:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
+            v_arr, err = _validate_particle_cloud(
+                request.vendor_particles, "vendor_particles"
+            )
+            if err:
+                raise ValueError(err)
 
-        n_agreements = request.n_agreements if request.n_agreements > 0 else 50000
+            # 2. Validate disagreement points
+            if not (0.0 <= request.d_c <= 1.0) or not (0.0 <= request.d_v <= 1.0):
+                raise ValueError(
+                    f"Disagreement points d_c={request.d_c}, d_v={request.d_v} must be in [0, 1]."
+                )
 
-        c_tensor = torch.from_numpy(c_arr).to(self.device)
-        v_tensor = torch.from_numpy(v_arr).to(self.device)
+            # 3. Validate epsilon if provided
+            err = _validate_epsilon(request)
+            if err:
+                raise ValueError(err)
 
-        zopa_exists, zopa_fraction = self.zopa_estimator.estimate_zopa(
-            customer_particles=c_tensor,
-            vendor_particles=v_tensor,
-            d_c=float(request.d_c),
-            d_v=float(request.d_v),
-            n_agreements=n_agreements,
-        )
-        total_ms = (time.perf_counter() - t0) * 1000.0
+            n_agreements = request.n_agreements if request.n_agreements > 0 else 50000
 
-        return negotiation_pb2.CheckZOPAResponse(
-            zopa_exists=bool(zopa_exists),
-            zopa_fraction=float(zopa_fraction),
-            latency_ms=float(total_ms),
-        )
+            c_tensor = torch.from_numpy(c_arr).to(self.device)
+            v_tensor = torch.from_numpy(v_arr).to(self.device)
+
+            zopa_exists, zopa_fraction = self.zopa_estimator.estimate_zopa(
+                customer_particles=c_tensor,
+                vendor_particles=v_tensor,
+                d_c=float(request.d_c),
+                d_v=float(request.d_v),
+                n_agreements=n_agreements,
+            )
+            total_ms = (time.perf_counter() - t0) * 1000.0
+
+            return negotiation_pb2.CheckZOPAResponse(
+                zopa_exists=bool(zopa_exists),
+                zopa_fraction=float(zopa_fraction),
+                latency_ms=float(total_ms),
+            )
+        except grpc.RpcError:
+            raise
+        except ValueError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        except Exception as exc:
+            context.abort(grpc.StatusCode.INTERNAL, f"CheckZOPA internal error: {exc}")
+
+    def BatchUpdateBelief(
+        self,
+        request: negotiation_pb2.BatchBeliefUpdateRequest,
+        context: grpc.ServicerContext,
+    ) -> negotiation_pb2.BatchBeliefUpdateResponse:
+        """
+        FIX 7: Batch unary RPC updating beliefs for multiple parties/observations
+        in a single gRPC round-trip (replaces V2 bidirectional streaming).
+        """
+        try:
+            t_batch_start = time.perf_counter()
+
+            if len(request.requests) == 0:
+                raise ValueError(
+                    "BatchBeliefUpdateRequest.requests must contain at least 1 item."
+                )
+
+            responses = []
+            for idx, req in enumerate(request.requests):
+                t_item_start = time.perf_counter()
+
+                party = req.party.strip().lower()
+                if party not in ("customer", "client", "vendor", "provider"):
+                    raise ValueError(
+                        f"requests[{idx}].party '{req.party}' must be 'customer' or 'vendor'."
+                    )
+
+                offer = np.asarray(req.observed_offer, dtype=np.float64)
+                err = _validate_agreement_bounds(offer, f"requests[{idx}].observed_offer")
+                if err:
+                    raise ValueError(err)
+
+                tau = float(req.tau) if req.tau > 0.0 else 0.3
+                if req.tau < 0.0 or not np.isfinite(tau):
+                    raise ValueError(
+                        f"requests[{idx}].tau must be positive, got {req.tau}."
+                    )
+
+                session_id = req.session_id or "default"
+                key = (session_id, party)
+
+                with self._belief_lock:
+                    updater = self._belief_updaters.get(key)
+                    if updater is None:
+                        updater = BayesianBeliefUpdater(
+                            n_particles=self._n_belief_particles,
+                            tau=tau,
+                            party=party,
+                            seed=self._seed,
+                        )
+                        self._belief_updaters[key] = updater
+                    info = updater.update(offer, party=party)
+
+                item_ms = (time.perf_counter() - t_item_start) * 1000.0
+                responses.append(
+                    negotiation_pb2.BeliefUpdateResponse(
+                        session_id=session_id,
+                        round_index=int(req.round_index),
+                        expected_weights=[float(w) for w in info["expected_weights"]],
+                        weight_uncertainty=[float(v) for v in info["weight_uncertainty"]],
+                        ess=float(info["ess"]),
+                        resampled=bool(info["resampled"]),
+                        rejuvenated=False,
+                        latency_ms=float(item_ms),
+                    )
+                )
+
+            total_ms = (time.perf_counter() - t_batch_start) * 1000.0
+            return negotiation_pb2.BatchBeliefUpdateResponse(
+                responses=responses,
+                total_latency_ms=float(total_ms),
+            )
+        except grpc.RpcError:
+            raise
+        except ValueError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        except Exception as exc:
+            context.abort(
+                grpc.StatusCode.INTERNAL, f"BatchUpdateBelief internal error: {exc}"
+            )
 
     def start(self, host: str = "127.0.0.1", port: int = 50051, max_workers: int = 4) -> int:
         """Starts the gRPC server and returns the bound port."""
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
         negotiation_pb2_grpc.add_NashSolverServiceServicer_to_server(self, self._server)
         negotiation_pb2_grpc.add_ZOPAServiceServicer_to_server(self, self._server)
+        negotiation_pb2_grpc.add_BeliefServiceServicer_to_server(self, self._server)
         bound_port = self._server.add_insecure_port(f"{host}:{port}")
         self._server.start()
         return bound_port
