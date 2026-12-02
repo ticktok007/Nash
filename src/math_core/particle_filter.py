@@ -13,7 +13,11 @@ stratified resampling when ESS < N / 2.
 from typing import Dict, Optional
 import numpy as np
 
-from src.math_core.utility_numpy import compute_utility_batch_numpy
+from src.math_core.utility_numpy import (
+    DEFAULT_BOUNDS_HI,
+    DEFAULT_BOUNDS_LO,
+    compute_utility_batch_numpy,
+)
 
 
 class BayesianBeliefUpdater:
@@ -62,6 +66,17 @@ class BayesianBeliefUpdater:
             self.n_particles, 1.0 / self.n_particles, dtype=np.float64
         )
 
+        # Reference contract cloud for normalized Boltzmann partition function Z(w_k)
+        # Ensures P(offer | w_k) = exp(u(offer; w_k)/tau) / Z(w_k) is a proper distribution
+        n_ref = 1024
+        u_ref = self.rng.random((n_ref, 6), dtype=np.float32)
+        ref_agreements = DEFAULT_BOUNDS_LO + u_ref * (DEFAULT_BOUNDS_HI - DEFAULT_BOUNDS_LO)
+        ref_agreements[:, 4] = np.clip(np.round(ref_agreements[:, 4]), 1.0, 4.0)
+        ref_agreements[:, 5] = np.clip(np.round(ref_agreements[:, 5]), 0.0, 2.0)
+        self._ref_agreements = ref_agreements
+        self._ref_log_z: Optional[np.ndarray] = None
+        self._ref_log_z_party: Optional[str] = None
+
     def effective_sample_size(self) -> float:
         """Computes Effective Sample Size (ESS) = 1 / sum(w_i^2)."""
         denom = float(np.sum(self.weights ** 2))
@@ -69,12 +84,29 @@ class BayesianBeliefUpdater:
             return 0.0
         return 1.0 / denom
 
+    def _get_log_z(self, party: str) -> np.ndarray:
+        """Computes or returns cached log partition function log Z(w_k) for each particle."""
+        if self._ref_log_z is None or self._ref_log_z_party != party:
+            ref_u = compute_utility_batch_numpy(
+                self._ref_agreements,
+                self.particles.astype(np.float32),
+                party=party,
+            ).astype(np.float64)  # [N, n_ref]
+            scaled = ref_u / self.tau
+            max_s = np.max(scaled, axis=1, keepdims=True)
+            self._ref_log_z = max_s[:, 0] + np.log(
+                np.mean(np.exp(scaled - max_s), axis=1)
+            )
+            self._ref_log_z_party = party
+        return self._ref_log_z
+
     def _boltzmann_likelihood(
         self, offer: np.ndarray, party: Optional[str] = None
     ) -> np.ndarray:
         """
-        Computes unnormalized Boltzmann likelihood exp(u(offer; w_i) / tau)
-        for each particle w_i, stabilized by subtracting max(u / tau).
+        Computes normalized Boltzmann likelihood:
+            P(offer | w_i) = exp(u(offer; w_i) / tau - log Z(w_i))
+        stabilized by subtracting the maximum log-likelihood across particles.
         """
         offer_arr = np.asarray(offer, dtype=np.float32).reshape(1, 6)
         active_party = self.party if party is None else party
@@ -84,7 +116,8 @@ class BayesianBeliefUpdater:
             party=active_party,
         )[:, 0].astype(np.float64)
 
-        logits = utilities / self.tau
+        log_z = self._get_log_z(active_party)
+        logits = (utilities / self.tau) - log_z
         logits -= np.max(logits)
         return np.exp(logits)
 
@@ -102,6 +135,8 @@ class BayesianBeliefUpdater:
         indices = np.clip(indices, 0, n - 1)
 
         self.particles = self.particles[indices].copy()
+        if self._ref_log_z is not None:
+            self._ref_log_z = self._ref_log_z[indices].copy()
         self.weights = np.full(n, 1.0 / n, dtype=np.float64)
         return indices
 
