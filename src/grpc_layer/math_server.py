@@ -17,6 +17,7 @@ Includes strict server-side input validation:
 """
 
 from concurrent import futures
+import math
 import os
 import threading
 import time
@@ -44,25 +45,58 @@ from src.math_core.zopa_torch import ZOPAEstimatorGPU
 WEIGHT_SUM_TOL = 1e-4
 BOUNDS_TOL = 1e-4
 MAX_EPSILON = 50.0
+_LOG2 = math.log(2.0)
+
+
+def _norm_term(val: float, lo: float, hi: float) -> float:
+    denom = hi - lo
+    if denom == 0.0:
+        return 0.0
+    s = (val - lo) / denom
+    if s < 0.0:
+        return 0.0
+    if s > 1.0:
+        return 1.0
+    return s
 
 
 def _customer_utility(x: np.ndarray, cw: np.ndarray) -> float:
+    s0 = _norm_term(float(x[0]), 99.0, 99.999)
+    s1 = _norm_term(float(x[1]), 50.0, 500.0)
+    s2 = _norm_term(float(x[2]), 0.0, 20.0)
+    s3 = _norm_term(float(x[3]), 6.0, 36.0)
+    s4 = _norm_term(float(x[4]), 1.0, 4.0)
+    s5 = _norm_term(float(x[5]), 0.0, 2.0)
+
+    u0 = math.log1p(s0) / _LOG2
+    u1 = 1.0 - s1
+    u2 = math.sqrt(s2)
+    u3 = 2.0 * (1.0 / (1.0 + s3) - 0.5)
+    u4 = s4
+    u5 = s5
+
     return float(
-        compute_utility_batch_numpy(
-            np.asarray(x, dtype=np.float32).reshape(1, 6),
-            np.asarray(cw, dtype=np.float32).reshape(1, 6),
-            party="customer",
-        )[0, 0]
+        cw[0] * u0 + cw[1] * u1 + cw[2] * u2 + cw[3] * u3 + cw[4] * u4 + cw[5] * u5
     )
 
 
 def _vendor_utility(x: np.ndarray, vw: np.ndarray) -> float:
+    s0 = _norm_term(float(x[0]), 99.0, 99.999)
+    s1 = _norm_term(float(x[1]), 50.0, 500.0)
+    s2 = _norm_term(float(x[2]), 0.0, 20.0)
+    s3 = _norm_term(float(x[3]), 6.0, 36.0)
+    s4 = _norm_term(float(x[4]), 1.0, 4.0)
+    s5 = _norm_term(float(x[5]), 0.0, 2.0)
+
+    u0 = 1.0 - (math.log1p(s0) / _LOG2)
+    u1 = s1
+    u2 = 1.0 - math.sqrt(s2)
+    u3 = 1.0 - 2.0 * (1.0 / (1.0 + s3) - 0.5)
+    u4 = 1.0 - s4
+    u5 = 1.0 - s5
+
     return float(
-        compute_utility_batch_numpy(
-            np.asarray(x, dtype=np.float32).reshape(1, 6),
-            np.asarray(vw, dtype=np.float32).reshape(1, 6),
-            party="vendor",
-        )[0, 0]
+        vw[0] * u0 + vw[1] * u1 + vw[2] * u2 + vw[3] * u3 + vw[4] * u4 + vw[5] * u5
     )
 
 

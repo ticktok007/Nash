@@ -85,15 +85,30 @@ def stage1_slsqp(cw: np.ndarray, vw: np.ndarray,
     bounds = list(zip(BOUNDS_LO, BOUNDS_HI))
     best_x, best_np = None, -np.inf
 
-    # Warm-start is first starting point
-    starting_points = []
+    # Warm-start fast path: try exact/perturbed warm-start first before 9 random starts
     if warm_start is not None:
-        perturbed = warm_start + np.random.uniform(-0.03, 0.03, size=6)
-        perturbed = np.clip(perturbed, BOUNDS_LO, BOUNDS_HI)
-        starting_points.append(perturbed)
+        x_ws = np.clip(warm_start, BOUNDS_LO, BOUNDS_HI)
+        try:
+            res_ws = minimize(
+                neg_nash_product,
+                x_ws,
+                args=(cw, vw, d_c, d_v, u_c_fn, u_v_fn),
+                method='SLSQP',
+                bounds=bounds,
+                options={'maxiter': 100, 'ftol': 1e-8}
+            )
+            np_ws = -res_ws.fun
+            if res_ws.success and np_ws > 0:
+                return round_discrete_terms(res_ws.x), float(np_ws), True
+            if np_ws > best_np:
+                best_np = np_ws
+                best_x = res_ws.x
+        except Exception:
+            pass
 
-    # Random starting points fill the rest
-    n_random = n_starts - len(starting_points)
+    # Random starting points if no warm-start or warm-start did not converge
+    starting_points = []
+    n_random = n_starts - (1 if warm_start is not None else 0)
     for _ in range(n_random):
         x0 = np.random.uniform(BOUNDS_LO, BOUNDS_HI)
         starting_points.append(x0)
