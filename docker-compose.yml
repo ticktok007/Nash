@@ -1,0 +1,27 @@
+services:
+  math-core:
+    build:
+      context: .
+      dockerfile: docker/math_core.Dockerfile
+    image: nash-bargaining/math-core:v3
+    container_name: nash-math-core
+    ports:
+      - "50051:50051"
+    environment:
+      - MATH_CORE_PORT=50051
+      - CUDA_VISIBLE_DEVICES=0
+      - PYTHONUNBUFFERED=1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/grpc_health_probe", "-addr=127.0.0.1:50051"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    restart: unless-stopped

@@ -12,6 +12,7 @@ jaxlib>=0.4.25
 # gRPC Microservices & Schema
 grpcio>=1.62.0
 grpcio-tools>=1.62.0
+grpcio-health-checking>=1.62.0
 protobuf>=4.25.0
 
 # Multi-Agent Framework & Orchestration

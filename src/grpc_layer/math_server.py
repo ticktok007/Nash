@@ -17,12 +17,19 @@ Includes strict server-side input validation:
 """
 
 from concurrent import futures
+import os
 import threading
 import time
 from typing import Dict, Optional, Tuple
 import grpc
 import numpy as np
 import torch
+
+try:
+    from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+    _HAS_GRPC_HEALTH = True
+except ImportError:
+    _HAS_GRPC_HEALTH = False
 
 from src.grpc_layer import negotiation_pb2, negotiation_pb2_grpc
 from src.math_core.nash_solver_enterprise import (
@@ -400,6 +407,18 @@ class GrpcMathServer(
         negotiation_pb2_grpc.add_NashSolverServiceServicer_to_server(self, self._server)
         negotiation_pb2_grpc.add_ZOPAServiceServicer_to_server(self, self._server)
         negotiation_pb2_grpc.add_BeliefServiceServicer_to_server(self, self._server)
+
+        if _HAS_GRPC_HEALTH:
+            health_servicer = health.HealthServicer()
+            health_pb2_grpc.add_HealthServicer_to_server(health_servicer, self._server)
+            for svc in (
+                "",
+                "negotiation.NashSolverService",
+                "negotiation.ZOPAService",
+                "negotiation.BeliefService",
+            ):
+                health_servicer.set(svc, health_pb2.HealthCheckResponse.SERVING)
+
         bound_port = self._server.add_insecure_port(f"{host}:{port}")
         self._server.start()
         return bound_port
@@ -410,10 +429,11 @@ class GrpcMathServer(
             self._server = None
 
 
-def serve(host: str = "0.0.0.0", port: int = 50051) -> None:
+def serve(host: str = "0.0.0.0", port: Optional[int] = None) -> None:
     """Blocking entrypoint for standalone math-core gRPC container."""
+    target_port = port if port is not None else int(os.getenv("MATH_CORE_PORT", "50051"))
     servicer = GrpcMathServer()
-    bound_port = servicer.start(host=host, port=port)
+    bound_port = servicer.start(host=host, port=target_port)
     print(f"GrpcMathServer listening on {host}:{bound_port} (device={servicer.device})")
     if servicer._server is not None:
         servicer._server.wait_for_termination()
