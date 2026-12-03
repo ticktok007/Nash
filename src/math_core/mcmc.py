@@ -14,8 +14,11 @@ Roberts-Rosenthal optimal proposal std for d=6:
 Target acceptance rate: 0.20 - 0.50 (optimal ~= 0.234 for high-d targets)
 """
 
+import logging
 from typing import Callable, Optional
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 # Roberts-Rosenthal optimal proposal std for 6D simplex
@@ -107,6 +110,14 @@ def metropolis_hastings_rejuvenate(
         total_proposed += n_steps
 
     acceptance_rate = total_accepted / total_proposed if total_proposed > 0 else 0.0
+    logger.info(
+        "MH partial rejuvenation: n_rejuvenated=%d/%d, n_steps=%d, proposal_std=%.3f, acceptance_rate=%.3f",
+        n_rejuvenate,
+        n_total,
+        n_steps,
+        proposal_std,
+        acceptance_rate,
+    )
 
     return {
         "particles": result_particles,
