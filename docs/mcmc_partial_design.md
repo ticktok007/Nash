@@ -70,7 +70,10 @@ Applying $T_M$ selectively to the subset $\mathcal{I}_{\text{low}}$ is equivalen
 
 $$\widetilde{T}(w' \mid w) = \mathbb{I}(w \in \mathcal{I}_{\text{high}}) \, \delta(w' - w) + \mathbb{I}(w \in \mathcal{I}_{\text{low}}) \, T_M(w' \mid w)$$
 
-Because the identity kernel $\delta(w' - w)$ trivially leaves $\pi_t$ invariant, any particle drawn from $\pi_t$ remains distributed according to $\pi_t$ after partial rejuvenation.
+> **Necessary Condition for Invariance (Fixed Index Split):**  
+> The partition into $\mathcal{I}_{\text{high}}$ and $\mathcal{I}_{\text{low}}$ **must be computed once from the pre-MH weights before any MH step begins** and held strictly fixed across all $M = 50$ steps. Never re-sort particles by weight mid-rejuvenation: if $\mathcal{I}_{\text{low}}$ depended on the evolving chain state, the mixture kernel would break detailed balance.
+
+Because $\mathcal{I}_{\text{high}} / \mathcal{I}_{\text{low}}$ is fixed a priori and the identity kernel $\delta(w' - w)$ trivially leaves $\pi_t$ invariant, any particle drawn from $\pi_t$ remains distributed according to $\pi_t$ after partial rejuvenation.
 
 ### 3.2 Log-Simplex Parameterization & Jacobian Correction
 
