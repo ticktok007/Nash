@@ -9,8 +9,7 @@
 An enterprise-grade autonomous negotiation platform combining game-theoretic mathematical optimization with multi-turn LLM semantic grounding. Designed for multi-issue contract bargaining with strict differential privacy guarantees, Bayesian opponent belief modeling, and tamper-evident audit logging.
 
 **Academic PBL Project:** AAIS AM4602 Project-Based Learning  
-**Institution:** CIT Chennai  
-**Supervisor:** Dr. P. Karthikeyan  
+
 
 ---
 
