@@ -73,6 +73,13 @@ def _simulate_negotiation(use_mcmc: bool, seed: int = 42) -> int:
 
 def test_mcmc_recovers_within_5_rounds_after_shift():
     """MCMC=True must recover L2 < 0.15 within 5 rounds after the shift at round 10."""
+    # Verify both conditions share identical reference agreement set (no confound)
+    pf_mcmc = BayesianBeliefUpdater(n_particles=1000, tau=0.3, party="vendor", seed=42, use_mcmc=True)
+    pf_base = BayesianBeliefUpdater(n_particles=1000, tau=0.3, party="vendor", seed=42, use_mcmc=False)
+    assert pf_mcmc._ref_agreements.shape == pf_base._ref_agreements.shape, (
+        "Reference agreement sets differ between conditions — results not comparable"
+    )
+
     recovery_round = _simulate_negotiation(use_mcmc=True, seed=42)
     print(f"\n[MCMC Tactic Shift] Recovered at round {recovery_round} (shift at {SHIFT_ROUND})")
     assert recovery_round <= SHIFT_ROUND + RECOVERY_ROUNDS_MAX, (
@@ -116,3 +123,25 @@ def test_mcmc_acceptance_rate_in_target_range():
     assert 0.20 <= mean_acc <= 0.50, (
         f"Mean MH acceptance rate {mean_acc:.3f} outside target [0.20, 0.50]"
     )
+
+
+def test_ess_hard_floor_guard_recovers_without_nan():
+    """Force ESS < 10 and verify emergency rejuvenation triggers cleanly with finite weights."""
+    pf = BayesianBeliefUpdater(n_particles=1000, tau=0.3, party="vendor", seed=42, use_mcmc=True)
+    # Collapse weights onto a single particle so ESS ~= 1.0 (< 10.0)
+    pf.weights = np.full(1000, 1e-9, dtype=np.float64)
+    pf.weights[0] = 1.0 - 999e-9
+    assert pf.effective_sample_size() < 10.0
+
+    offer = np.array([99.5, 150.0, 10.0, 18.0, 2.0, 1.0], dtype=np.float64)
+    info = pf.update(offer)
+
+    assert info["resampled"] is True
+    assert info["rejuvenation_triggered"] is True
+    assert info["partial_frac_used"] == 0.50
+    assert np.all(np.isfinite(pf.weights))
+    assert np.isclose(pf.weights.sum(), 1.0, atol=1e-6)
+    assert np.all(np.isfinite(info["expected_weights"]))
+    assert info["weight_entropy"] > 0.0
+    assert pf.effective_sample_size() > 100.0
+
