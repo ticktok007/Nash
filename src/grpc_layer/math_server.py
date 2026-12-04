@@ -403,11 +403,13 @@ class GrpcMathServer(
                             tau=tau,
                             party=party,
                             seed=self._seed,
+                            use_mcmc=True,
                         )
                         self._belief_updaters[key] = updater
                     info = updater.update(offer, party=party)
 
                 item_ms = (time.perf_counter() - t_item_start) * 1000.0
+                rejuv_fired = bool(info["rejuvenation_triggered"])
                 responses.append(
                     negotiation_pb2.BeliefUpdateResponse(
                         session_id=session_id,
@@ -416,8 +418,13 @@ class GrpcMathServer(
                         weight_uncertainty=[float(v) for v in info["weight_uncertainty"]],
                         ess=float(info["ess"]),
                         resampled=bool(info["resampled"]),
-                        rejuvenated=False,
+                        rejuvenated=rejuv_fired,
                         latency_ms=float(item_ms),
+                        acceptance_rate=float(info["acceptance_rate"]),
+                        rejuvenation_triggered=rejuv_fired,
+                        partial_frac_used=float(info["partial_frac_used"]),
+                        weight_entropy=float(info["weight_entropy"]),
+                        particle_diversity=float(info["particle_diversity"]),
                     )
                 )
 

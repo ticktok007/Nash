@@ -115,6 +115,11 @@ message BeliefUpdateResponse {
   bool resampled = 6;
   bool rejuvenated = 7;
   float latency_ms = 8;
+  float acceptance_rate = 9;              // Phase 2: MH acceptance rate
+  bool rejuvenation_triggered = 10;       // Phase 2: MCMC rejuvenation fired
+  float partial_frac_used = 11;           // Phase 2: fraction mutated (e.g. 0.20)
+  float weight_entropy = 12;              // Phase 2: -sum(w_i log w_i)
+  float particle_diversity = 13;          // Phase 2: mean pairwise cosine dist (top 50%)
 }
 
 message BatchBeliefUpdateRequest {

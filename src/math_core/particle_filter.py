@@ -37,7 +37,7 @@ class BayesianBeliefUpdater:
         tau: float = 0.3,
         party: str = "vendor",
         seed: Optional[int] = None,
-        use_mcmc: bool = False,
+        use_mcmc: bool = True,
         mcmc_partial_frac: float = 0.20,
         mcmc_n_steps: int = 50,
         mcmc_proposal_std: float = ROBERTS_ROSENTHAL_STD_6D,
@@ -255,19 +255,21 @@ class BayesianBeliefUpdater:
         resampled = False
         mcmc_result = None
         belief_reset_triggered = False
+        partial_frac_used = 0.0
 
         # Day 30 Hard Floor Guard: catastrophic degeneracy -> emergency rejuvenation
         if ess < 10.0:
             self.stratified_resample()
             resampled = True
             if self.use_mcmc:
+                partial_frac_used = 0.50
                 log_target = self._build_log_target_fn(active_party)
                 mcmc_result = metropolis_hastings_rejuvenate(
                     particles=self.particles,
                     particle_weights=pre_resample_weights,
                     log_target_fn=log_target,
                     n_steps=max(100, 2 * self.mcmc_n_steps),
-                    partial_frac=0.50,
+                    partial_frac=partial_frac_used,
                     proposal_std=self.mcmc_proposal_std,
                     rng=self.rng,
                 )
@@ -303,6 +305,7 @@ class BayesianBeliefUpdater:
             resampled = True
 
             if self.use_mcmc:
+                partial_frac_used = float(active_partial_frac)
                 if shift_detected:
                     # Seed bottom-weight slots from uniform Dirichlet prior so MH escapes old mode
                     n_seed = max(1, int(self.n_particles * active_partial_frac))
@@ -324,18 +327,26 @@ class BayesianBeliefUpdater:
                 self._ref_log_z = None  # invalidate cached log-Z after particle move
 
         weight_entropy = float(-np.sum(self.weights * np.log(self.weights + 1e-12)))
+        particle_diversity = self.get_particle_diversity()
+        rejuvenation_triggered = mcmc_result is not None
+        acceptance_rate = (
+            float(mcmc_result["acceptance_rate"]) if rejuvenation_triggered else 0.0
+        )
 
         return {
             "ess": float(ess),
             "resampled": resampled,
             "expected_weights": self.get_expected_weights(),
             "weight_uncertainty": self.get_weight_uncertainty(),
+            "acceptance_rate": acceptance_rate,
             "mcmc_acceptance_rate": (
-                mcmc_result["acceptance_rate"] if mcmc_result is not None else None
+                float(mcmc_result["acceptance_rate"]) if rejuvenation_triggered else None
             ),
-            "rejuvenation_triggered": mcmc_result is not None,
+            "rejuvenation_triggered": rejuvenation_triggered,
+            "partial_frac_used": float(partial_frac_used),
             "belief_reset_triggered": belief_reset_triggered,
             "weight_entropy": weight_entropy,
+            "particle_diversity": particle_diversity,
         }
 
     def get_expected_weights(self) -> np.ndarray:
@@ -347,3 +358,18 @@ class BayesianBeliefUpdater:
         mean = self.get_expected_weights()
         diff = self.particles - mean[None, :]
         return np.sum(self.weights[:, None] * (diff ** 2), axis=0)
+
+    def get_particle_diversity(self) -> float:
+        """
+        Computes mean pairwise cosine distance (1 - cos_sim) across the
+        top-50% highest-weight particles.
+        """
+        n_top = max(2, self.n_particles // 2)
+        top_idx = np.argsort(self.weights)[-n_top:]
+        top_particles = self.particles[top_idx]
+        norms = np.linalg.norm(top_particles, axis=1, keepdims=True)
+        unit = top_particles / np.maximum(norms, 1e-12)
+        sim_matrix = unit @ unit.T
+        off_diag_sum = float(np.sum(sim_matrix) - np.trace(sim_matrix))
+        mean_cos_sim = off_diag_sum / float(n_top * (n_top - 1))
+        return float(np.clip(1.0 - mean_cos_sim, 0.0, 2.0))

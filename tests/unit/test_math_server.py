@@ -206,6 +206,14 @@ def test_fix7_batch_update_belief_both_parties_single_call(grpc_channel):
     assert len(resp_v.weight_uncertainty) == 6
     assert 0.0 < resp_c.ess <= 1000.0
     assert 0.0 < resp_v.ess <= 1000.0
+    # Phase 2 BeliefUpdateResponse fields
+    assert resp_c.weight_entropy > 0.0
+    assert resp_v.weight_entropy > 0.0
+    assert 0.0 <= resp_c.particle_diversity <= 2.0
+    assert 0.0 <= resp_v.particle_diversity <= 2.0
+    assert 0.0 <= resp_c.partial_frac_used <= 1.0
+    assert 0.0 <= resp_c.acceptance_rate <= 1.0
+    assert isinstance(resp_c.rejuvenation_triggered, bool)
 
 
 def test_fix7_batch_update_belief_validation_errors(grpc_channel):

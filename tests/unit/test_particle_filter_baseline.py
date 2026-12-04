@@ -65,7 +65,9 @@ def _sample_boltzmann_proposals(
 
 def _run_single_seed_trajectory(seed: int, n_rounds: int = 20, tau: float = 0.3):
     """Runs 20 rounds for a single seed and returns per-round L2 errors and ESS."""
-    pf = BayesianBeliefUpdater(n_particles=1000, tau=tau, party="vendor", seed=seed)
+    pf = BayesianBeliefUpdater(
+        n_particles=1000, tau=tau, party="vendor", seed=seed, use_mcmc=False
+    )
     proposals = _sample_boltzmann_proposals(
         TRUE_WEIGHTS, n_rounds=n_rounds, tau=0.03, party="vendor", seed=1000 + seed
     )
