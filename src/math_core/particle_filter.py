@@ -11,7 +11,8 @@ stratified resampling when ESS < N / 2.
 """
 
 from collections import deque
-from typing import Deque, Dict, Optional
+import logging
+from typing import Callable, Deque, Dict, Optional
 import numpy as np
 
 from src.math_core.mcmc import ROBERTS_ROSENTHAL_STD_6D, metropolis_hastings_rejuvenate
@@ -22,6 +23,16 @@ from src.math_core.utility_numpy import (
     compute_utility_batch_numpy,
     normalize_agreements_numpy,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def log_audit_event(event_type: str, payload: Dict[str, object]) -> None:
+    """
+    Placeholder audit ledger hook (wired to Phase 3 tamper-evident ledger).
+    Logs high-severity belief integrity events such as BELIEF_RESET.
+    """
+    logger.warning("AUDIT_EVENT [%s]: %s", event_type, payload)
 
 
 class BayesianBeliefUpdater:
@@ -42,6 +53,7 @@ class BayesianBeliefUpdater:
         mcmc_n_steps: int = 50,
         mcmc_proposal_std: float = ROBERTS_ROSENTHAL_STD_6D,
         offer_window: int = 6,
+        audit_logger: Optional[Callable[[str, Dict[str, object]], None]] = None,
     ) -> None:
         """
         Initializes N particles from Dirichlet(alpha) with uniform weights.
@@ -75,6 +87,7 @@ class BayesianBeliefUpdater:
         self._offer_history: Deque[np.ndarray] = deque(maxlen=max(1, int(offer_window)))
         self._ema_offer_ll: Optional[float] = None
         self._shift_recovery_rounds: int = 0
+        self._audit_logger = audit_logger if audit_logger is not None else log_audit_event
 
         alpha_vec = (
             np.ones(6, dtype=np.float64)
@@ -257,7 +270,7 @@ class BayesianBeliefUpdater:
         belief_reset_triggered = False
         partial_frac_used = 0.0
 
-        # Day 30 Hard Floor Guard: catastrophic degeneracy -> emergency rejuvenation
+        # Day 30 Hard Floor Guard: catastrophic degeneracy (ESS < 10)
         if ess < 10.0:
             self.stratified_resample()
             resampled = True
@@ -268,22 +281,48 @@ class BayesianBeliefUpdater:
                     particles=self.particles,
                     particle_weights=pre_resample_weights,
                     log_target_fn=log_target,
-                    n_steps=max(100, 2 * self.mcmc_n_steps),
-                    partial_frac=partial_frac_used,
-                    proposal_std=self.mcmc_proposal_std,
+                    n_steps=100,
+                    partial_frac=0.50,
+                    proposal_std=1.2,
                     rng=self.rng,
                 )
                 self.particles = mcmc_result["particles"]
                 self._ref_log_z = None  # invalidate cached log-Z after particle move
-                if self.effective_sample_size() < 10.0:
-                    self.particles = self.rng.dirichlet(
-                        np.ones(6), size=self.n_particles
-                    )
-                    self.weights = np.full(
-                        self.n_particles, 1.0 / self.n_particles, dtype=np.float64
-                    )
-                    belief_reset_triggered = True
-                    self._ref_log_z = None
+
+            # Re-evaluate post-emergency diversity & ESS against current offer
+            # (identical resampled copies have uniform weight ESS=N but n_unique < 10)
+            n_unique = int(len(np.unique(np.round(self.particles, 6), axis=0)))
+            post_lik = self._boltzmann_likelihood(offer_vec, party=active_party)
+            post_sum = float(np.sum(post_lik))
+            if not np.isfinite(post_sum) or post_sum <= 0.0:
+                post_ess = 0.0
+            else:
+                post_w = post_lik / post_sum
+                post_ess = float(1.0 / np.sum(post_w ** 2))
+            effective_post_ess = min(post_ess, float(n_unique))
+
+            if effective_post_ess < 10.0:
+                self.particles = self.rng.dirichlet(
+                    np.ones(6), size=self.n_particles
+                ).astype(np.float64)
+                self.weights = np.full(
+                    self.n_particles, 1.0 / self.n_particles, dtype=np.float64
+                )
+                belief_reset_triggered = True
+                self._ref_log_z = None
+                self._offer_history.clear()
+                self._ema_offer_ll = None
+                self._audit_logger(
+                    "BELIEF_RESET",
+                    {
+                        "party": active_party,
+                        "pre_ess": float(ess),
+                        "post_ess": float(effective_post_ess),
+                        "n_unique": n_unique,
+                        "tau": float(self.tau),
+                        "n_particles": int(self.n_particles),
+                    },
+                )
 
         # Normal resampling threshold (ESS < N / 2) or tactic-shift surprise trigger
         elif (

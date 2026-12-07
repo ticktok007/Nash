@@ -120,6 +120,7 @@ message BeliefUpdateResponse {
   float partial_frac_used = 11;           // Phase 2: fraction mutated (e.g. 0.20)
   float weight_entropy = 12;              // Phase 2: -sum(w_i log w_i)
   float particle_diversity = 13;          // Phase 2: mean pairwise cosine dist (top 50%)
+  bool belief_reset_triggered = 14;       // Phase 2: ESS < 10 hard-floor BELIEF_RESET fired
 }
 
 message BatchBeliefUpdateRequest {

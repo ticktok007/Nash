@@ -425,6 +425,7 @@ class GrpcMathServer(
                         partial_frac_used=float(info["partial_frac_used"]),
                         weight_entropy=float(info["weight_entropy"]),
                         particle_diversity=float(info["particle_diversity"]),
+                        belief_reset_triggered=bool(info["belief_reset_triggered"]),
                     )
                 )
 
